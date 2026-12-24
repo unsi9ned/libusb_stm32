@@ -154,6 +154,7 @@ static const struct usb_string_descriptor *const dtable[] = {
     &prod_desc_en,
 };
 
+static vcp_status_t  udev_is_init = VCP_STATUS_FAIL;
 static usbd_device   udev;
 static uint32_t	     ubuf[0x20];
 
@@ -417,6 +418,44 @@ static usbd_respond cdc_setconf (usbd_device *dev, uint8_t cfg) {
     }
 }
 
+#if defined(CDC_USE_IRQ)
+	#if defined(STM32L052xx) || defined(STM32F070xB) || \
+		defined(STM32F042x6)
+		#define USB_HANDLER     USB_IRQHandler
+		#define USB_NVIC_IRQ    USB_IRQn
+	#elif defined(STM32L100xC) || defined(STM32G4)
+		#define USB_HANDLER     USB_LP_IRQHandler
+		#define USB_NVIC_IRQ    USB_LP_IRQn
+	#elif defined(USBD_PRIMARY_OTGHS) && \
+		(defined(STM32F446xx) || defined(STM32F429xx))
+		#define USB_HANDLER     OTG_HS_IRQHandler
+		#define USB_NVIC_IRQ    OTG_HS_IRQn
+		/* WA. With __WFI/__WFE interrupt will not be fired
+		 * faced with F4 series and OTGHS only
+		 */
+		#undef  __WFI
+		#define __WFI __NOP
+	#elif defined(STM32L476xx) || defined(STM32F429xx) || \
+		  defined(STM32F105xC) || defined(STM32F107xC) || \
+		  defined(STM32F446xx) || defined(STM32F411xE) || \
+		  defined(STM32H743xx)
+		#define USB_HANDLER     OTG_FS_IRQHandler
+		#define USB_NVIC_IRQ    OTG_FS_IRQn
+	#elif defined(STM32F103x6)
+		#define USB_HANDLER     USB_LP_CAN1_RX0_IRQHandler
+		#define USB_NVIC_IRQ    USB_LP_CAN1_RX0_IRQn
+	#elif defined(STM32F103xE)
+		#define USB_HANDLER     USB_LP_CAN1_RX0_IRQHandler
+		#define USB_NVIC_IRQ    USB_LP_CAN1_RX0_IRQn
+	#else
+		#error Not supported
+	#endif
+#endif
+
+void USB_HANDLER(void) {
+    if(udev_is_init == VCP_STATUS_OK) usbd_poll(&udev);
+}
+
 //------------------------------------------------------------------------------
 // Initialization
 //------------------------------------------------------------------------------
@@ -440,7 +479,7 @@ static vcp_status_t vcp_init(vcp_size_t rx_fifo_size,
 		txBuf.size = tx_fifo_size;
 		txBuf.head = 0;
 		txBuf.tail = 0;
-		txBuf.buffer = (uint8_t*)malloc(rx_fifo_size);
+		txBuf.buffer = (uint8_t*)malloc(tx_fifo_size);
 	}
 
 	if(!rxBuf.buffer || !txBuf.buffer)
@@ -463,7 +502,10 @@ static vcp_status_t vcp_init(vcp_size_t rx_fifo_size,
 	usbd_reg_config(&udev, cdc_setconf);
 	usbd_reg_control(&udev, cdc_control);
 	usbd_reg_descr(&udev, cdc_getdesc);
-
+	udev_is_init = VCP_STATUS_OK;
+#if defined(CDC_USE_IRQ)
+	NVIC_EnableIRQ(USB_NVIC_IRQ);
+#endif
 	usbd_enable(&udev, true);
 	usbd_connect(&udev, true);
 
@@ -500,7 +542,9 @@ static void vcp_process()
 	int32_t sent;
 	uint16_t available = tx_fifo_available();
 
-	usbd_poll(&udev);
+#if !defined(CDC_USE_IRQ)
+	if(udev_is_init == VCP_STATUS_OK) usbd_poll(&udev);
+#endif
 
 	// Сначала досылаем старые данные
 	if(expected > 0)
