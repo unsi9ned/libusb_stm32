@@ -4,7 +4,7 @@
 #include "stm32_compat.h"
 #include "usb.h"
 #include "usb_cdc.h"
-#include "vcp.h"
+#include "cdc_if.h"
 
 #define CDC_EP0_SIZE    0x08
 #define CDC_RXD_EP      0x01
@@ -154,9 +154,9 @@ static const struct usb_string_descriptor *const dtable[] = {
     &prod_desc_en,
 };
 
-static vcp_status_t  udev_is_init = VCP_STATUS_FAIL;
-static usbd_device   udev;
-static uint32_t	     ubuf[0x20];
+static cdc_if_status_t  udev_is_init = CDC_IF_STATUS_FAIL;
+static usbd_device      udev;
+static uint32_t	        ubuf[0x20];
 
 //------------------------------------------------------------------------------
 // Ring Buffers
@@ -179,17 +179,46 @@ typedef struct
 tRingBuffer;
 
 static tRingBuffer rxBuf = {.status = {.isInit = 0}, .buffer = 0};
-static tRingBuffer txBuf = {.status = {.isInit = 0}, .buffer = 0};
 
 //------------------------------------------------------------------------------
 // COM Port Configuration
 //------------------------------------------------------------------------------
-static struct usb_cdc_line_coding cdc_line = {
-    .dwDTERate          = 115200,
-    .bCharFormat        = USB_CDC_1_STOP_BITS,
-    .bParityType        = USB_CDC_NO_PARITY,
-    .bDataBits          = 8,
-};
+#define USB_CDC_CONFIG_DEFAULT {\
+		.dwDTERate          = 115200,\
+		.bCharFormat        = USB_CDC_1_STOP_BITS,\
+		.bParityType        = USB_CDC_NO_PARITY,\
+		.bDataBits          = 8,\
+	}
+
+static struct usb_cdc_line_coding cdc_line = USB_CDC_CONFIG_DEFAULT;
+
+static usart_config_t cdc_config_to_usart(struct usb_cdc_line_coding line)
+{
+	usart_config_t cfg;
+
+	cfg.baud_rate = cdc_line.dwDTERate;
+
+	switch(cdc_line.bCharFormat)
+	{
+		case USB_CDC_1_STOP_BITS: cfg.stop_bits = USART_STOP_BITS_1;     break;
+		case USB_CDC_1_5_STOP_BITS: cfg.stop_bits = USART_STOP_BITS_1_5; break;
+		case USB_CDC_2_STOP_BITS: cfg.stop_bits = USART_STOP_BITS_2;     break;
+		default: cfg.stop_bits = USART_STOP_BITS_1;                      break;
+	}
+
+	if(cdc_line.bDataBits == 9) cfg.data_bits = USART_DATA_BITS_9;
+	else                        cfg.data_bits = USART_DATA_BITS_8;
+
+	switch(cdc_line.bParityType)
+	{
+		case USB_CDC_NO_PARITY: cfg.parity = USART_PARITY_NO;     break;
+		case USB_CDC_EVEN_PARITY: cfg.parity = USART_PARITY_EVEN; break;
+		case USB_CDC_ODD_PARITY: cfg.parity = USART_PARITY_ODD;   break;
+		default: cfg.parity = USART_PARITY_NO;                    break;
+	}
+
+	return cfg;
+}
 
 static usbd_respond cdc_getdesc (usbd_ctlreq *req, void **address, uint16_t *length) {
     const uint8_t dtype = req->wValue >> 8;
@@ -231,31 +260,6 @@ static usbd_respond cdc_control(usbd_device *dev, usbd_ctlreq *req, usbd_rqc_cal
             return usbd_ack;
         case USB_CDC_SET_LINE_CODING:
             memcpy(&cdc_line, req->data, sizeof(cdc_line));
-
-			vcp_config_t cfg;
-			cfg.baud_rate = cdc_line.dwDTERate;
-
-			switch(cdc_line.bCharFormat)
-			{
-				case USB_CDC_1_STOP_BITS: cfg.stop_bits = VCP_STOP_BITS_1;     break;
-				case USB_CDC_1_5_STOP_BITS: cfg.stop_bits = VCP_STOP_BITS_1_5; break;
-				case USB_CDC_2_STOP_BITS: cfg.stop_bits = VCP_STOP_BITS_2;     break;
-				default: cfg.stop_bits = VCP_STOP_BITS_1;                      break;
-			}
-
-			if(cdc_line.bDataBits == 9) cfg.data_bits = VCP_DATA_BITS_9;
-			else                        cfg.data_bits = VCP_DATA_BITS_8;
-
-			switch(cdc_line.bParityType)
-			{
-				case USB_CDC_NO_PARITY: cfg.parity = VCP_PARITY_NO;     break;
-				case USB_CDC_EVEN_PARITY: cfg.parity = VCP_PARITY_EVEN; break;
-				case USB_CDC_ODD_PARITY: cfg.parity = VCP_PARITY_ODD;   break;
-				default: cfg.parity = VCP_PARITY_NO;                    break;
-			}
-
-			VcpDev.set_config(cfg);
-
             return usbd_ack;
         case USB_CDC_GET_LINE_CODING:
             dev->status.data_ptr = &cdc_line;
@@ -269,42 +273,16 @@ static usbd_respond cdc_control(usbd_device *dev, usbd_ctlreq *req, usbd_rqc_cal
 }
 
 //------------------------------------------------------------------------------
-// Запись байта данных в буфер отправки
-//------------------------------------------------------------------------------
-static void tx_fifo_write(uint8_t byte)
-{
-	uint32_t next = (txBuf.head + 1) % txBuf.size;
-
-	if(next == txBuf.tail) return;
-
-	txBuf.buffer[txBuf.head] = byte;
-	txBuf.head = next;
-}
-
-//------------------------------------------------------------------------------
-// Извлечение байта данных из буфера отправки
-//------------------------------------------------------------------------------
-static vcp_status_t tx_fifo_read(uint8_t *byte)
-{
-	if(txBuf.head == txBuf.tail || !byte) return VCP_STATUS_FAIL;
-
-	*byte = txBuf.buffer[txBuf.tail];
-	txBuf.tail = (txBuf.tail + 1) % txBuf.size;
-
-	return VCP_STATUS_OK;
-}
-
-//------------------------------------------------------------------------------
 // Извлечение байта данных из буфера приема
 //------------------------------------------------------------------------------
-static vcp_status_t rx_fifo_read(uint8_t *byte)
+static cdc_if_status_t rx_fifo_read(uint8_t *byte)
 {
-	if(rxBuf.head == rxBuf.tail || !byte) return VCP_STATUS_FAIL;
+	if(rxBuf.head == rxBuf.tail || !byte) return CDC_IF_STATUS_FAIL;
 
 	*byte = rxBuf.buffer[rxBuf.tail];
 	rxBuf.tail = (rxBuf.tail + 1) % rxBuf.size;
 
-	return VCP_STATUS_OK;
+	return CDC_IF_STATUS_OK;
 }
 
 //------------------------------------------------------------------------------
@@ -318,16 +296,6 @@ static void rx_fifo_write(uint8_t byte)
 
 	rxBuf.buffer[rxBuf.head] = byte;
 	rxBuf.head = next;
-}
-
-//------------------------------------------------------------------------------
-// Чтение байта данных без удаления из буфера
-//------------------------------------------------------------------------------
-static vcp_status_t rx_fifo_peak(uint8_t *byte)
-{
-	if(rxBuf.head == rxBuf.tail || !byte) return VCP_STATUS_FAIL;
-	*byte = rxBuf.buffer[rxBuf.tail];
-	return VCP_STATUS_OK;
 }
 
 //------------------------------------------------------------------------------
@@ -355,14 +323,6 @@ static uint32_t fifo_available(tRingBuffer * buf)
 static uint32_t rx_fifo_available()
 {
 	return fifo_available(&rxBuf);
-}
-
-//------------------------------------------------------------------------------
-// Узнать количество байт готовых к отправке
-//------------------------------------------------------------------------------
-static uint32_t tx_fifo_available()
-{
-	return fifo_available(&txBuf);
 }
 
 //------------------------------------------------------------------------------
@@ -450,102 +410,100 @@ static usbd_respond cdc_setconf (usbd_device *dev, uint8_t cfg) {
 	#else
 		#error Not supported
 	#endif
-#endif
 
-void USB_HANDLER(void) {
-    if(udev_is_init == VCP_STATUS_OK) usbd_poll(&udev);
+void USB_HANDLER(void)
+{
+	if(udev_is_init == CDC_IF_STATUS_OK) usbd_poll(&udev);
 }
+
+#endif
 
 //------------------------------------------------------------------------------
 // Initialization
 //------------------------------------------------------------------------------
-static vcp_status_t vcp_init(vcp_size_t rx_fifo_size,
-                             vcp_size_t tx_fifo_size,
-                             vcp_preinit_func periph_init)
+static cdc_if_status_t cdc_init(usart_if_t *usart,
+                                cdc_if_size_t rx_fifo_size,
+                                cdc_if_size_t tx_fifo_size)
 {
-	if(!rx_fifo_size || !tx_fifo_size) return VCP_STATUS_FAIL;
-
 	/* Выделение памяти под буферы */
 	if(!rxBuf.status.isInit)
 	{
 		rxBuf.size = rx_fifo_size;
 		rxBuf.head = 0;
 		rxBuf.tail = 0;
-		rxBuf.buffer = (uint8_t*)malloc(rx_fifo_size);
+		rxBuf.buffer = (uint8_t*)malloc(rxBuf.size);
 	}
 
-	if(!txBuf.status.isInit)
-	{
-		txBuf.size = tx_fifo_size;
-		txBuf.head = 0;
-		txBuf.tail = 0;
-		txBuf.buffer = (uint8_t*)malloc(tx_fifo_size);
-	}
-
-	if(!rxBuf.buffer || !txBuf.buffer)
+	if(!rxBuf.buffer)
 	{
 		free((void*)rxBuf.buffer);
-		free((void*)txBuf.buffer);
 		rxBuf.buffer = NULL;
-		txBuf.buffer = NULL;
 		rxBuf.status.isInit = 0;
-		txBuf.status.isInit = 0;
 
-		return VCP_STATUS_FAIL;
+		return CDC_IF_STATUS_FAIL;
 	}
-
-	/* Предварительная инициализация периферии, если нужно */
-	if(periph_init) periph_init();
 
 	/* Инициализация ядра USB */
 	usbd_init(&udev, &usbd_hw, CDC_EP0_SIZE, ubuf, sizeof(ubuf));
 	usbd_reg_config(&udev, cdc_setconf);
 	usbd_reg_control(&udev, cdc_control);
 	usbd_reg_descr(&udev, cdc_getdesc);
-	udev_is_init = VCP_STATUS_OK;
+	udev_is_init = CDC_IF_STATUS_OK;
 #if defined(CDC_USE_IRQ)
 	NVIC_EnableIRQ(USB_NVIC_IRQ);
 #endif
 	usbd_enable(&udev, true);
 	usbd_connect(&udev, true);
 
-	return VCP_STATUS_OK;
-}
-
-//------------------------------------------------------------------------------
-// Установка конфигурации UART. Пользователь переопределяет эту функцию
-// при необходимости в структуре vcp_driver_t
-//------------------------------------------------------------------------------
-static void vcp_set_config(vcp_config_t cfg)
-{
-
-}
-
-static void vcp_loopback()
-{
-	while(rx_fifo_available())
+	if(usart)
 	{
-		uint8_t byte = 0;
-		rx_fifo_read(&byte);
-		tx_fifo_write(byte);
+		usart->init(cdc_config_to_usart(cdc_line), (usart_if_size_t)rx_fifo_size, (usart_if_size_t)tx_fifo_size);
+		return (usart->is_init() == USART_IF_STATUS_OK) ? CDC_IF_STATUS_OK : CDC_IF_STATUS_FAIL;
 	}
+
+	return CDC_IF_STATUS_FAIL;
 }
 
 //------------------------------------------------------------------------------
 // Обработка событий usb_core и отправка данных от устройсва к хосту
 //------------------------------------------------------------------------------
-static void vcp_process()
+static void cdc_process(usart_if_t *usart)
 {
+	static struct usb_cdc_line_coding prev_config = USB_CDC_CONFIG_DEFAULT;
 	static uint8_t fifo[CDC_DATA_SZ];
 	static uint32_t fifo_pos = 0;
 	static int32_t expected = 0;
 	int32_t sent;
-	uint16_t available = tx_fifo_available();
+	uint16_t available = 0;
 
 #if !defined(CDC_USE_IRQ)
-	if(udev_is_init == VCP_STATUS_OK) usbd_poll(&udev);
+	if(udev_is_init == CDC_IF_STATUS_OK) usbd_poll(&udev);
 #endif
 
+	if(!usart || usart->is_init() == USART_IF_STATUS_FAIL)
+		return;
+	else
+		available = (usart) ? usart->available() : 0;
+
+	// Обновляем конфигурацию USART
+	if((cdc_line.dwDTERate != prev_config.dwDTERate) ||
+	   (cdc_line.bCharFormat != prev_config.bCharFormat) ||
+	   (cdc_line.bParityType != prev_config.bParityType) ||
+	   (cdc_line.bDataBits != prev_config.bDataBits))
+	{
+		usart->set_config(cdc_config_to_usart(cdc_line));
+		prev_config = cdc_line;
+	}
+
+	// Записываем принятые от хоста в устройство
+	while(rx_fifo_available())
+	{
+		uint8_t byte;
+		rx_fifo_read(&byte);
+		usart->write(byte);
+	}
+
+	// Отправляем данные из устройства хосту
 	// Сначала досылаем старые данные
 	if(expected > 0)
 		goto send;
@@ -558,7 +516,7 @@ static void vcp_process()
 
 	for (int i = 0; i < expected; i++)
 	{
-		tx_fifo_read(&fifo[i]);
+		usart->read(&fifo[i]);
 	}
 
 send:
@@ -574,16 +532,14 @@ send:
 }
 
 //------------------------------------------------------------------------------
-// Virtual Com Port driver description
+// Описание интерфейса CDC
 //------------------------------------------------------------------------------
-vcp_driver_t VcpDev =
+cdc_if_t cdcif =
 {
-	.init = vcp_init,
-	.set_config = vcp_set_config,
-	.write = tx_fifo_write,
-	.read = rx_fifo_read,
-	.peak = rx_fifo_peak,
-	.available = rx_fifo_available,
-	.loopback = vcp_loopback,
-	.process = vcp_process,
+	/* Инициализация драйвера и установка конфигурации UART */
+	. init = cdc_init,
+
+	/* Обработка событий ядра USB */
+	. process = cdc_process,
 };
+

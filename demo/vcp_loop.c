@@ -1,5 +1,6 @@
 #include "stm32_compat.h"
-#include "vcp.h"
+#include "cdc_if.h"
+#include "vcp_if.h"
 
 static void soft_disconnect()
 {
@@ -26,14 +27,27 @@ static void soft_disconnect()
 
 int main(void)
 {
-	if(VcpDev.init(512, 512, soft_disconnect) == VCP_STATUS_FAIL)
+	soft_disconnect();
+
+	if(cdcif.init(&vcpif.usartif, 512, 512) == CDC_IF_STATUS_FAIL)
 	{
 		while(1);
 	}
 
 	while(1)
 	{
-		VcpDev.process();
-		VcpDev.loopback();
+		cdcif.process(&vcpif.usartif);
+
+#if 0
+		usart->loopback();
+#else
+		while(vcpif.available())
+		{
+			unsigned char byte;
+
+			vcpif.read(&byte);
+			vcpif.write(byte);
+		}
+#endif
 	}
 }
